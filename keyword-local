@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""keyword.local - give random IP:port targets easy names like myapp.local (any TCP/UDP service, Linux & Windows)
+
+  keyword-local add myapp 192.168.1.50:8080 --listen 80   http://myapp.local -> 192.168.1.50:8080
+  keyword-local add db 10.0.0.7:5432                      db.local:5432 (TCP) -> 10.0.0.7:5432
+  keyword-local add dns 10.0.0.1:53 --udp                 dns.local:53 (UDP)
+  keyword-local add game 10.0.0.9:27015 --both            TCP and UDP
+  keyword-local rm myapp                                  remove a name
+  keyword-local rm db tcp/5432                            remove one route
+  keyword-local ls
+  keyword-local daemon                                    (run by systemd on boot)
+
+--listen PORT sets the port you use locally (default: same as the target's port).
+
+How it works: each name gets its own loopback address (127.77.0.x) written to
+/etc/hosts, and the daemon forwards that address's ports to the real ip:port.
+Because every name has its own address, no HTTP Host header is needed, so
+any TCP or UDP protocol works (ssh, postgres, dns, game servers, ...).
+"""
+import asyncio, json, os, re, sys, tempfile, time
+
+WIN = sys.platform == "win32"
+if WIN:
+    _data = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "keyword-local")
+    CONFIG = os.environ.get("KEYWORD_CONFIG", os.path.join(_data, "hosts.json"))
+    HOSTS = os.environ.get("KEYWORD_HOSTS", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\drivers\etc\hosts"))
+else:
+    CONFIG = os.environ.get("KEYWORD_CONFIG", "/etc/keyword-local/hosts.json")
+    HOSTS = os.environ.get("KEYWORD_HOSTS", "/etc/hosts")
+PREFIX = os.environ.get("KEYWORD_PREFIX", "127.77.0.")
+BEGIN, END = "# BEGIN keyword.local", "# END keyword.local"
+NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+UDP_IDLE = 60
+
+
+# ---------- config ----------
+def load():
+    try:
+        with open(CONFIG) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def save(data):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CONFIG))
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONFIG)
+
+
+def parse_target(t):
+    host, _, port = t.rpartition(":")
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError(f"target must be HOST:PORT, got {t!r}")
+    return host.strip("[]"), int(port)
+
+
+def sync_hosts(cfg):
+    with open(HOSTS) as f:
+        text = f.read()
+    text = re.sub(rf"\n?{re.escape(BEGIN)}.*?{re.escape(END)}\n?", "\n", text, flags=re.S).rstrip("\n") + "\n"
+    if cfg:
+        lines = [BEGIN] + [f"{v['ip']} {n}.local" for n, v in sorted(cfg.items())] + [END]
+        text += "\n" + "\n".join(lines) + "\n"
+    with open(HOSTS, "w") as f:  # in place: /etc/hosts may be a bind mount
+        f.write(text)
+    if WIN:  # make Windows forget cached lookups
+        import subprocess
+        subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
+
+
+# ---------- TCP ----------
+async def pipe(r, w):
+    try:
+        while chunk := await r.read(65536):
+            w.write(chunk)
+            await w.drain()
+        if w.can_write_eof():
+            w.write_eof()
+    except (ConnectionError, OSError, asyncio.CancelledError):
+        pass
+
+
+async def handle_tcp(routes, key, cr, cw):
+    uw = None
+    try:
+        host, port = parse_target(routes[key])
+        ur, uw = await asyncio.wait_for(asyncio.open_connection(host, port), 5)
+        await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+    except Exception:
+        pass
+    finally:
+        for w in (cw, uw):
+            if w:
+                w.close()
+
+
+# ---------- UDP ----------
+class Upstream(asyncio.DatagramProtocol):
+    def __init__(self, relay, addr):
+        self.relay, self.addr = relay, addr
+
+    def datagram_received(self, data, _):
+        self.relay.touch(self.addr)
+        self.relay.transport.sendto(data, self.addr)
+
+
+class UDPRelay(asyncio.DatagramProtocol):
+    def __init__(self, routes, key):
+        self.routes, self.key = routes, key
+        self.sessions = {}  # client addr -> [transport|None, buffer, last_seen]
+        self.transport = None
+        self.reaper = None
+
+    def connection_made(self, transport):
+        self.transport = transport
+        self.reaper = asyncio.get_running_loop().call_later(UDP_IDLE, self.reap)
+
+    def touch(self, addr):
+        if addr in self.sessions:
+            self.sessions[addr][2] = time.monotonic()
+
+    def datagram_received(self, data, addr):
+        s = self.sessions.get(addr)
+        if s is None:
+            s = self.sessions[addr] = [None, [], time.monotonic()]
+            asyncio.ensure_future(self.open(addr))
+        s[2] = time.monotonic()
+        if s[0]:
+            s[0].sendto(data)
+        else:
+            s[1].append(data)
+
+    async def open(self, addr):
+        try:
+            host, port = parse_target(self.routes[self.key])
+            t, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                lambda: Upstream(self, addr), remote_addr=(host, port))
+        except Exception:
+            self.sessions.pop(addr, None)
+            return
+        s = self.sessions.get(addr)
+        if s is None:
+            t.close()
+            return
+        s[0] = t
+        for d in s[1]:
+            t.sendto(d)
+        s[1].clear()
+
+    def reap(self):
+        now = time.monotonic()
+        for addr, s in list(self.sessions.items()):
+            if now - s[2] > UDP_IDLE:
+                if s[0]:
+                    s[0].close()
+                del self.sessions[addr]
+        self.reaper = asyncio.get_running_loop().call_later(UDP_IDLE / 2, self.reap)
+
+    def close(self):
+        if self.reaper:
+            self.reaper.cancel()
+        for s in self.sessions.values():
+            if s[0]:
+                s[0].close()
+        self.transport.close()
+
+
+# ---------- daemon ----------
+def desired(cfg):
+    """{(ip, port, proto): target}"""
+    out = {}
+    for v in cfg.values():
+        for rk, target in v["routes"].items():
+            proto, port = rk.split("/")
+            out[(v["ip"], int(port), proto)] = target
+    return out
+
+
+async def daemon():
+    routes = {}      # live view read by handlers
+    running = {}     # key -> closer
+    warned = set()
+    last_cfg = None
+    loop = asyncio.get_running_loop()
+    print("keyword.local daemon started", flush=True)
+    try:
+        while True:
+            try:
+                cfg = load()
+            except (OSError, ValueError):  # file mid-write; try next cycle
+                await asyncio.sleep(1)
+                continue
+            if cfg != last_cfg:
+                sync_hosts(cfg)
+                last_cfg = cfg
+            want = desired(cfg)
+            routes.clear()
+            routes.update(want)
+            for key in list(running):
+                if key not in want:
+                    running.pop(key)()
+                    print(f"stopped {key}", flush=True)
+            for key in want:
+                if key in running:
+                    continue
+                ip, port, proto = key
+                try:
+                    if proto == "tcp":
+                        srv = await asyncio.start_server(
+                            lambda r, w, k=key: handle_tcp(routes, k, r, w), ip, port)
+                        running[key] = srv.close
+                    else:
+                        relay = UDPRelay(routes, key)
+                        await loop.create_datagram_endpoint(lambda: relay, local_addr=(ip, port))
+                        running[key] = relay.close
+                    print(f"listening {ip}:{port}/{proto} -> {want[key]}", flush=True)
+                    warned.discard(key)
+                except OSError as e:
+                    if key not in warned:
+                        warned.add(key)
+                        print(f"cannot bind {ip}:{port}/{proto}: {e}", flush=True)
+            await asyncio.sleep(2)
+    finally:
+        for close in running.values():
+            close()
+        try:
+            sync_hosts({})
+        except Exception:
+            pass
+
+
+# ---------- CLI ----------
+def next_ip(cfg):
+    used = {v["ip"] for v in cfg.values()}
+    for i in range(2, 255):
+        if PREFIX + str(i) not in used:
+            return PREFIX + str(i)
+    sys.exit("out of addresses")
+
+
+def cmd_add(a):
+    flags = [x for x in a if x.startswith("--")]
+    pos = [x for x in a if not x.startswith("--")]
+    listen = None
+    if "--listen" in flags:
+        i = a.index("--listen")
+        listen = a[i + 1]
+        pos.remove(listen)
+        flags.remove("--listen")
+    if len(pos) != 2 or set(flags) - {"--udp", "--both", "--tcp"}:
+        sys.exit(__doc__)
+    name, target = pos[0].lower().removesuffix(".local"), pos[1]
+    if not NAME_RE.match(name):
+        sys.exit("name must be letters, digits, hyphens")
+    _, tport = parse_target(target)
+    lport = int(listen) if listen else tport
+    protos = ["tcp", "udp"] if "--both" in flags else ["udp"] if "--udp" in flags else ["tcp"]
+    cfg = load()
+    entry = cfg.setdefault(name, {"ip": next_ip(cfg), "routes": {}})
+    for p in protos:
+        entry["routes"][f"{p}/{lport}"] = target
+        print(f"{name}.local:{lport}/{p} -> {target}")
+    save(cfg)
+
+
+def cmd_rm(a):
+    cfg = load()
+    name = a[0].lower().removesuffix(".local")
+    if name not in cfg:
+        sys.exit("no such name")
+    if len(a) == 2:
+        if cfg[name]["routes"].pop(a[1], None) is None:
+            sys.exit("no such route (use e.g. tcp/5432)")
+        if not cfg[name]["routes"]:
+            del cfg[name]
+    else:
+        del cfg[name]
+    save(cfg)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+    elif a[0] == "daemon":
+        if WIN:
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+            if sys.stdout is None:  # pythonw has no console: log to a file instead
+                os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+                sys.stdout = sys.stderr = open(os.path.join(os.path.dirname(CONFIG), "daemon.log"), "a", buffering=1)
+        try:
+            asyncio.run(daemon())
+        except KeyboardInterrupt:
+            pass
+    elif a[0] == "add":
+        cmd_add(a[1:])
+    elif a[0] in ("rm", "remove") and len(a) in (2, 3):
+        cmd_rm(a[1:])
+    elif a[0] in ("ls", "list"):
+        for n, v in sorted(load().items()):
+            print(f"{n}.local ({v['ip']})")
+            for rk, t in sorted(v["routes"].items()):
+                proto, port = rk.split("/")
+                print(f"    :{port}/{proto} -> {t}")
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

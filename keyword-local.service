@@ -1,0 +1,10 @@
+[Unit]
+Description=keyword.local - friendly .local names for IP:port targets
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/keyword-local daemon
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
